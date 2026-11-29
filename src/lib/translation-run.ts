@@ -74,6 +74,7 @@ async function attempt(chunk: string, signal: AbortSignal): Promise<Attempt> {
   try {
     return { ok: true, sentences: await processChunk(chunk, { signal }) };
   } catch (error) {
+    console.error("Translation chunk failed:", error);
     return { ok: false, charged: error instanceof ClaudeResponseError };
   }
 }
