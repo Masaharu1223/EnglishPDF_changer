@@ -60,6 +60,8 @@ beforeEach(() => {
   }));
   mocks.refundUsage.mockResolvedValue(undefined);
   mocks.processChunk.mockImplementation(async (chunk: string) => sentencesOf(chunk));
+  // 失敗の理由はログに出す。テストの出力が埋もれないよう、ここでは黙らせる
+  vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -144,6 +146,14 @@ describe("最初の予約", () => {
 });
 
 describe("失敗したチャンクの再試行", () => {
+  it("Claude の呼び出しが失敗したら、その理由をログに出す(本文は出さない)", async () => {
+    const error = new Error("401 invalid x-api-key");
+    mocks.processChunk.mockRejectedValueOnce(error);
+    await runTranslation(input());
+    expect(console.error).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith("Translation chunk failed:", error);
+  });
+
   it("課金されていない失敗は、追加の予約なしで1回だけ再試行する", async () => {
     mocks.processChunk.mockRejectedValueOnce(new Error("overloaded"));
     const result = await runTranslation(input());
