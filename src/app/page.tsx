@@ -1,8 +1,9 @@
 "use client";
-// トップページ。PDF/TXTの読み込みまたはテキスト貼り付けから、英文の分割・翻訳を順に行い結果を表示する。
-// ログイン中は完了した結果を履歴に自動保存し、リロード後も結果を復元する。
+// トップページ。PDF/TXTのファイルか貼り付けたテキストを翻訳API(/api/translations)に1回で送り、結果を表示する。
+// ログイン中に最後まで翻訳できたら、サーバーが履歴に保存する。リロード後も結果を復元する。
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import FileUploader from "@/components/FileUploader";
 import SentenceList from "@/components/SentenceList";
 import ShadowingSheet from "@/components/ShadowingSheet";
@@ -11,22 +12,61 @@ import UsageNotice from "@/components/UsageNotice";
 import { fetchUsage, useUsage } from "@/components/UsageProvider";
 import { useSession } from "@/lib/auth-client";
 import { overLimitMessage } from "@/lib/format";
+import {
+  requestTranslation,
+  type RejectedBody,
+  type TranslationDone,
+  type TranslationRequest,
+} from "@/lib/translation-client";
 import type { Sentence, ProcessingState } from "@/types";
 
 type InputMode = "file" | "text";
 type ResultView = "cards" | "shadowing";
-type SourceType = "pdf" | "txt" | "paste";
-type SaveState = "idle" | "saving" | "saved" | "error" | "sessionExpired";
+type SaveState = "idle" | "saved" | "error";
+type PageState = ProcessingState & { historyLink?: boolean };
 
 const SENTENCES_STORAGE_KEY = "pdfex:sentences";
-const MAX_CONSECUTIVE_FAILURES = 3;
+const DISCONNECTED_SAVING_MESSAGE =
+  "通信が切れたため、ここでは結果を表示できませんでした。翻訳はこのまま進み、最後まで翻訳できれば自動で履歴に保存されます。数分たってから履歴を開いて確認し、なければもう一度お試しください。";
+const DISCONNECTED_MESSAGE =
+  "通信が切れたため、結果を受け取れませんでした。インターネットの接続を確認して、もう一度お試しください。";
+
+// 引数: 翻訳の結果 / 返り値: 最後まで翻訳できなかったときの案内(できていれば null)
+function problemMessage(result: TranslationDone): string | null {
+  if (result.status === "complete") return null;
+  const hasResult = result.sentences.length > 0;
+  const parts: string[] = [];
+  if (result.failedChunks > 0) parts.push(`${result.failedChunks}個のチャンクを翻訳できませんでした。`);
+  if (result.status === "aborted") {
+    parts.push(`続けて失敗したため、翻訳を中断しました(残り${result.notProcessed}個は処理していません)。`);
+  }
+  if (result.status === "incomplete") {
+    parts.push(`時間がかかりすぎたため、途中で翻訳を止めました(残り${result.notProcessed}個は処理していません)。`);
+  }
+  if (hasResult) parts.push("翻訳できた分は表示していますが、一部が抜けているため履歴には保存されません。");
+  parts.push(
+    result.status === "incomplete"
+      ? "文章を短く分けて、もう一度お試しください。"
+      : "時間をおいて、もう一度お試しください。"
+  );
+  return parts.join("");
+}
+
+// 引数: 断られたときのステータスと本文 / 返り値: 画面に出す案内
+async function rejectedMessage(status: number, body: RejectedBody): Promise<string> {
+  if (status === 429 && (body.reason === "personal" || body.reason === "pool") && typeof body.required === "number") {
+    const current = await fetchUsage();
+    if (current) return overLimitMessage(body.required, current);
+  }
+  return body.error || "翻訳を始められませんでした。時間をおいて、もう一度お試しください。";
+}
 
 // 引数: なし / 返り値: トップページの画面(JSX)
 export default function Home() {
   const { data: session } = useSession();
   const { refresh: refreshUsage } = useUsage();
   const [sentences, setSentences] = useState<Sentence[]>([]);
-  const [state, setState] = useState<ProcessingState>({ status: "idle" });
+  const [state, setState] = useState<PageState>({ status: "idle" });
   const [inputMode, setInputMode] = useState<InputMode>("file");
   const [textInput, setTextInput] = useState("");
   const [resultView, setResultView] = useState<ResultView>("cards");
@@ -68,176 +108,68 @@ export default function Home() {
 
   const isBusy = state.status === "extracting" || state.status === "processing";
 
-  // 引数: text(英文のテキスト), meta(履歴に保存するタイトルと入力の種類) / 返り値: なし(分割・翻訳して画面と履歴を更新する)
-  const processText = async (
-    text: string,
-    meta: { title: string; sourceType: SourceType }
-  ) => {
+  // 引数: 送る内容(題名と、本文かファイル) / 返り値: なし(サーバーで翻訳し、結果を画面に出す。保存はサーバーが行う)
+  const translate = async (request: TranslationRequest) => {
     setSentences([]);
     setSaveState("idle");
-    setState({ status: "processing", progress: "Splitting text into chunks..." });
+    const loggedIn = Boolean(session?.user);
 
-    const splitRes = await fetch("/api/process", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "split", text }),
-    });
-    if (!splitRes.ok) {
-      const err = await splitRes.json();
-      throw new Error(err.error || "Failed to split text");
-    }
-    const { chunks } = (await splitRes.json()) as { chunks: string[] };
-
-    const current = await fetchUsage();
-    const minCharge = current?.translate.minCharge ?? 0;
-    const totalChars = chunks.reduce((sum, c) => sum + Math.max(c.length, minCharge), 0);
-    if (current && totalChars > current.translate.remaining) {
-      void refreshUsage();
-      throw new Error(overLimitMessage(totalChars, current));
-    }
-
-    const collectedSentences: Sentence[] = [];
-
-    let nextSentenceIndex = 0;
-    let limitMessage: string | null = null;
-    let failedChunks = 0;
-    let consecutiveFailures = 0;
-    let aborted = false;
-    let notProcessed = 0;
-    for (let i = 0; i < chunks.length; i++) {
+    const outcome = await requestTranslation(request, (completed, total) => {
+      if (total <= 0) return;
       setState({
         status: "processing",
-        progress: `Translating... ${Math.round((i / chunks.length) * 100)}% (${i}/${chunks.length} chunks)`,
-        completedChunks: i,
-        totalChunks: chunks.length,
+        progress: `Translating... ${Math.round((completed / total) * 100)}% (${completed}/${total} chunks)`,
+        completedChunks: completed,
+        totalChunks: total,
       });
-
-      try {
-        const translateRes = await fetch("/api/process", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "translate", chunk: chunks[i] }),
-        });
-        if (translateRes.status === 429) {
-          const err = await translateRes.json().catch(() => ({}));
-          limitMessage = err.error || "利用上限に達しました。";
-          break;
-        }
-        if (!translateRes.ok) {
-          const err = await translateRes.json();
-          throw new Error(err.error || "Failed to translate chunk");
-        }
-        const { sentences: chunkSentences } = (await translateRes.json()) as {
-          sentences: { original: string; translation: string }[];
-        };
-
-        const newSentences = chunkSentences.map((s) => ({
-          id: `sentence-${nextSentenceIndex++}`,
-          original: s.original,
-          translation: s.translation,
-        }));
-        collectedSentences.push(...newSentences);
-        setSentences((prev) => [...prev, ...newSentences]);
-        consecutiveFailures = 0;
-      } catch (chunkError) {
-        console.error(`Chunk ${i + 1}/${chunks.length} failed, skipping:`, chunkError);
-        failedChunks += 1;
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          aborted = true;
-          notProcessed = chunks.length - (i + 1);
-          break;
-        }
-      }
-    }
-
+    });
     void refreshUsage();
 
-    if (limitMessage) {
-      setState({
-        status: "error",
-        error:
-          collectedSentences.length > 0
-            ? `途中で翻訳を中断しました。${limitMessage} ここまでの結果は表示していますが、履歴には保存されません。`
-            : limitMessage,
-      });
-      return;
-    }
-
-    if (failedChunks > 0) {
-      setState({
-        status: "error",
-        error:
-          `${failedChunks}個のチャンクを翻訳できませんでした。` +
-          (aborted
-            ? `続けて失敗したため、翻訳を中断しました(残り${notProcessed}個は処理していません)。`
-            : "") +
-          (collectedSentences.length > 0
-            ? "翻訳できた分は表示していますが、一部が抜けているため履歴には保存されません。"
-            : "") +
-          "時間をおいて、もう一度お試しください。",
-      });
-      return;
-    }
-
-    setState({
-      status: "done",
-      completedChunks: chunks.length,
-      totalChunks: chunks.length,
-    });
-
-    if (session?.user && collectedSentences.length > 0) {
-      setSaveState("saving");
-      try {
-        const saveRes = await fetch("/api/documents", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: meta.title,
-            sourceType: meta.sourceType,
-            rawText: text,
-            sentences: collectedSentences.map((s, index) => ({
-              position: index,
-              original: s.original,
-              translation: s.translation,
-            })),
-          }),
-        });
-        setSaveState(
-          saveRes.ok ? "saved" : saveRes.status === 401 ? "sessionExpired" : "error"
-        );
-      } catch (saveError) {
-        console.error("Failed to save document:", saveError);
-        setSaveState("error");
+    if (outcome.kind === "done") {
+      const { result } = outcome;
+      setSentences(
+        result.sentences.map((s, index) => ({
+          id: `sentence-${index}`,
+          original: s.original,
+          translation: s.translation,
+        }))
+      );
+      const problem = problemMessage(result);
+      if (problem) {
+        setState({ status: "error", error: problem });
+        return;
       }
+      setState({ status: "done" });
+      setSaveState(result.documentId !== null ? "saved" : result.saveFailed ? "error" : "idle");
+      return;
     }
+
+    if (outcome.kind === "rejected") {
+      setState({ status: "error", error: await rejectedMessage(outcome.status, outcome.body) });
+      return;
+    }
+
+    if (outcome.kind === "error") {
+      setState({ status: "error", error: outcome.error });
+      return;
+    }
+
+    setState(
+      outcome.started && loggedIn
+        ? { status: "error", error: DISCONNECTED_SAVING_MESSAGE, historyLink: true }
+        : { status: "error", error: DISCONNECTED_MESSAGE }
+    );
   };
 
-  // 引数: file(選択されたファイル) / 返り値: なし(テキストを抽出して processText に渡す)
+  // 引数: file(選択されたファイル) / 返り値: なし(ファイルをそのまま送って翻訳する)
   const handleFileSelected = async (file: File) => {
-    setSentences([]);
-    setState({ status: "extracting", progress: "Extracting text from file..." });
-
+    setState({ status: "extracting", progress: "Uploading the file..." });
     try {
       const arrayBuffer = await file.arrayBuffer();
       const base64 = btoa(
         new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), "")
       );
-      const extractRes = await fetch("/api/extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fileName: file.name, fileData: base64 }),
-      });
-      if (!extractRes.ok) {
-        const err = await extractRes.json();
-        throw new Error(err.error || "Failed to extract text");
-      }
-      const { text } = await extractRes.json();
-
-      await processText(text, {
-        title: file.name,
-        sourceType: file.name.toLowerCase().endsWith(".pdf") ? "pdf" : "txt",
-      });
+      await translate({ title: file.name, fileName: file.name, fileData: base64 });
     } catch (error) {
       setState({
         status: "error",
@@ -246,16 +178,13 @@ export default function Home() {
     }
   };
 
-  // 引数: なし / 返り値: なし(貼り付けたテキストを processText に渡す)
+  // 引数: なし / 返り値: なし(貼り付けたテキストを送って翻訳する)
   const handleTextSubmit = async () => {
     const trimmed = textInput.trim();
     if (!trimmed) return;
-
+    setState({ status: "processing", progress: "Preparing translation..." });
     try {
-      await processText(trimmed, {
-        title: trimmed.slice(0, 40),
-        sourceType: "paste",
-      });
+      await translate({ title: trimmed.slice(0, 40), text: trimmed });
     } catch (error) {
       setState({
         status: "error",
@@ -352,6 +281,11 @@ export default function Home() {
         {state.status === "error" && (
           <div className="bg-red-50 border border-red-200 rounded-lg p-4 text-red-700">
             {state.error}
+            {state.historyLink && (
+              <Link href="/history" className="block mt-2 text-blue-600 hover:underline">
+                履歴を見る
+              </Link>
+            )}
           </div>
         )}
 
@@ -359,15 +293,11 @@ export default function Home() {
           <p className="text-center text-sm text-gray-400">
             {!session?.user
               ? "ログインすると処理結果が履歴として保存されます"
-              : saveState === "saving"
-                ? "保存中..."
-                : saveState === "saved"
-                  ? "履歴に保存しました"
-                  : saveState === "error"
-                    ? "履歴への保存に失敗しました(結果はこのまま表示されています)"
-                    : saveState === "sessionExpired"
-                      ? "ログインの有効期限が切れたため、保存できませんでした。もう一度ログインしてください(結果はこのまま表示されています)"
-                      : null}
+              : saveState === "saved"
+                ? "履歴に保存しました"
+                : saveState === "error"
+                  ? "履歴への保存に失敗しました(結果はこのまま表示されています)"
+                  : null}
           </p>
         )}
 
