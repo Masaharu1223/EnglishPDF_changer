@@ -272,7 +272,7 @@ describe("ホーム画面: 通信が切れたとき", () => {
     handler = () => stream([START, { type: "progress", completedChunks: 1, totalChunks: 3 }], "error");
     render(<Home />);
     submit();
-    expect(await screen.findByText(/最後まで翻訳できれば自動で履歴に保存されます/)).toBeTruthy();
+    expect(await screen.findByText(/履歴を開くと「翻訳中」と表示され/)).toBeTruthy();
     expect(screen.getByRole("link", { name: "履歴を見る" }).getAttribute("href")).toBe("/history");
   });
 
@@ -281,7 +281,7 @@ describe("ホーム画面: 通信が切れたとき", () => {
     handler = () => stream([START]);
     render(<Home />);
     submit();
-    expect(await screen.findByText(/最後まで翻訳できれば自動で履歴に保存されます/)).toBeTruthy();
+    expect(await screen.findByText(/履歴を開くと「翻訳中」と表示され/)).toBeTruthy();
   });
 
   it("未ログイン: 結果を受け取れなかったことと、接続の確認を案内する(履歴は案内しない)", async () => {

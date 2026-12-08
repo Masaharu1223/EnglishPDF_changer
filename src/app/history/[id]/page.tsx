@@ -1,4 +1,5 @@
 // 履歴詳細ページ。保存済みの教材1件の例文を表示し、削除ボタンを提供する。
+// 翻訳中なら、終わるまで待つよう案内する(削除ボタンは出さない。終われば完了になるか、消えるため)。
 
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -54,10 +55,16 @@ export default async function HistoryDetailPage({
             <h1 className="text-2xl font-bold text-gray-900">{doc.title}</h1>
             <p className="text-sm text-gray-500 mt-1">{formatDateTimeJST(doc.createdAt)}</p>
           </div>
-          <DeleteDocumentButton id={doc.id} />
+          {doc.status === "complete" && <DeleteDocumentButton id={doc.id} />}
         </div>
 
-        <SentenceResultView sentences={sentences} />
+        {doc.status === "translating" ? (
+          <p className="bg-blue-50 border border-blue-200 text-blue-800 rounded-lg p-4">
+            翻訳中です。終わると、ここに表示されます。しばらくたってから、ページを読み込み直してください。
+          </p>
+        ) : (
+          <SentenceResultView sentences={sentences} />
+        )}
       </div>
     </main>
   );

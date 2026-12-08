@@ -27,7 +27,7 @@ type PageState = ProcessingState & { historyLink?: boolean };
 
 const SENTENCES_STORAGE_KEY = "pdfex:sentences";
 const DISCONNECTED_SAVING_MESSAGE =
-  "通信が切れたため、ここでは結果を表示できませんでした。翻訳はこのまま進み、最後まで翻訳できれば自動で履歴に保存されます。数分たってから履歴を開いて確認し、なければもう一度お試しください。";
+  "通信が切れたため、ここでは結果を表示できませんでした。翻訳はこのまま進みます。履歴を開くと「翻訳中」と表示され、最後まで翻訳できればそのまま履歴に残ります。履歴から消えていた場合は、もう一度お試しください。";
 const DISCONNECTED_MESSAGE =
   "通信が切れたため、結果を受け取れませんでした。インターネットの接続を確認して、もう一度お試しください。";
 
