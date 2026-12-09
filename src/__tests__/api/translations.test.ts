@@ -1,5 +1,6 @@
 // POST /api/translations(本文を1回で受け取り、サーバーで最後まで翻訳する API)をテストする。
 // 認証・翻訳の関数・保存・PDF の読み取り・after は偽物にし、返事の種類、流す知らせの順番、保存の条件を確かめる。
+// 保存は、予約が通ったら「翻訳中」の行を作り、全部訳せたら完了にし、訳せなければ消す流れを確かめる。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import type { RunInput, RunResult } from "@/lib/translation-run";
@@ -10,6 +11,9 @@ const mocks = vi.hoisted(() => {
     getSession: vi.fn(),
     runTranslation: vi.fn(),
     saveDocument: vi.fn(),
+    createTranslatingDocument: vi.fn(),
+    completeDocument: vi.fn(),
+    discardTranslatingDocument: vi.fn(),
     extractTextFromPDF: vi.fn(),
     afterTasks: [] as Promise<unknown>[],
   };
@@ -26,13 +30,18 @@ vi.mock("@/lib/translation-run", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/translation-run")>()),
   runTranslation: mocks.runTranslation,
 }));
-vi.mock("@/lib/documents", () => ({ saveDocument: mocks.saveDocument }));
+vi.mock("@/lib/documents", () => ({
+  saveDocument: mocks.saveDocument,
+  createTranslatingDocument: mocks.createTranslatingDocument,
+  completeDocument: mocks.completeDocument,
+  discardTranslatingDocument: mocks.discardTranslatingDocument,
+}));
 vi.mock("@/lib/pdf-parser", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pdf-parser")>()),
   extractTextFromPDF: mocks.extractTextFromPDF,
 }));
 
-import { POST } from "@/app/api/translations/route";
+import { POST, maxDuration } from "@/app/api/translations/route";
 
 const TEXT = "Hello there. How are you? I am fine.";
 const SESSION = { user: { id: "u1", email: "user@example.com", emailVerified: true } };
@@ -95,6 +104,9 @@ beforeEach(() => {
   mocks.getSession.mockResolvedValue(null);
   mocks.runTranslation.mockImplementation(runsTo(okResult()));
   mocks.saveDocument.mockResolvedValue(42);
+  mocks.createTranslatingDocument.mockResolvedValue(7);
+  mocks.completeDocument.mockResolvedValue(true);
+  mocks.discardTranslatingDocument.mockResolvedValue(undefined);
   mocks.extractTextFromPDF.mockResolvedValue(TEXT);
 });
 afterEach(() => {
@@ -104,6 +116,9 @@ afterEach(() => {
   mocks.getSession.mockReset();
   mocks.runTranslation.mockReset();
   mocks.saveDocument.mockReset();
+  mocks.createTranslatingDocument.mockReset();
+  mocks.completeDocument.mockReset();
+  mocks.discardTranslatingDocument.mockReset();
   mocks.extractTextFromPDF.mockReset();
 });
 
@@ -307,7 +322,7 @@ describe("ファイルの入力", () => {
     const fileData = Buffer.from(TEXT, "utf-8").toString("base64");
     await readEvents(await call({ title: "a.txt", fileName: "A.TXT", fileData }));
     expect(mocks.runTranslation.mock.calls[0][0].chunks.join(" ")).toContain("Hello there.");
-    expect(mocks.saveDocument).toHaveBeenCalledWith(
+    expect(mocks.createTranslatingDocument).toHaveBeenCalledWith(
       expect.objectContaining({ sourceType: "txt", rawText: TEXT })
     );
   });
@@ -316,7 +331,7 @@ describe("ファイルの入力", () => {
     mocks.getSession.mockResolvedValue(SESSION);
     await readEvents(await call({ title: "a.pdf", fileName: "a.pdf", fileData: "AAAA" }));
     expect(mocks.extractTextFromPDF).toHaveBeenCalledTimes(1);
-    expect(mocks.saveDocument).toHaveBeenCalledWith(expect.objectContaining({ sourceType: "pdf" }));
+    expect(mocks.createTranslatingDocument).toHaveBeenCalledWith(expect.objectContaining({ sourceType: "pdf" }));
   });
 
   it("壊れたファイルで読み取りに失敗したら 400(何度やり直しても同じなので 500 にしない)", async () => {
@@ -335,63 +350,182 @@ describe("ファイルの入力", () => {
   });
 });
 
+const SENTENCES_SAVED = [
+  { position: 0, original: "Hello there.", translation: "こんにちは。" },
+  { position: 1, original: "How are you?", translation: "元気?" },
+];
+
 describe("履歴への保存", () => {
-  it("ログイン中で最後まで終わったら保存し、done に教材の id を入れる", async () => {
+  it("ログイン中: 予約が通ったら翻訳中の行を作り、最後まで終わったら同じ行を完了にする", async () => {
     mocks.getSession.mockResolvedValue(SESSION);
     const events = await readEvents(await call({ title: "My title", text: TEXT }));
-    expect(mocks.saveDocument).toHaveBeenCalledWith({
+    expect(mocks.createTranslatingDocument).toHaveBeenCalledWith({
       userId: "u1",
       title: "My title",
       sourceType: "paste",
       rawText: TEXT,
-      sentences: [
-        { position: 0, original: "Hello there.", translation: "こんにちは。" },
-        { position: 1, original: "How are you?", translation: "元気?" },
-      ],
     });
-    expect(events.at(-1)).toMatchObject({ documentId: 42, saveFailed: false });
+    expect(mocks.completeDocument).toHaveBeenCalledWith("u1", 7, SENTENCES_SAVED);
+    expect(mocks.discardTranslatingDocument).not.toHaveBeenCalled();
+    expect(mocks.saveDocument).not.toHaveBeenCalled();
+    expect(events.at(-1)).toMatchObject({ documentId: 7, saveFailed: false });
   });
 
-  it("未ログインなら保存しない", async () => {
+  it("翻訳中の行は、予約が通ってから作る(予約より前には作らない)", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.runTranslation.mockImplementation(async (input: RunInput) => {
+      expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
+      input.onReserved?.();
+      expect(mocks.createTranslatingDocument).toHaveBeenCalledTimes(1);
+      return okResult();
+    });
+    await readEvents(await call({ title: "t", text: TEXT }));
+  });
+
+  it("行を作るのが翻訳より遅く終わっても、待ってから完了にする", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    const row = deferred<number>();
+    mocks.createTranslatingDocument.mockReturnValue(row.promise);
+    const res = await call({ title: "t", text: TEXT });
+    const reading = readEvents(res);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mocks.completeDocument).not.toHaveBeenCalled();
+    row.resolve(9);
+    const events = await reading;
+    expect(mocks.completeDocument).toHaveBeenCalledWith("u1", 9, SENTENCES_SAVED);
+    expect(events.at(-1)).toMatchObject({ documentId: 9 });
+  });
+
+  it("未ログイン: 行を作らず、完了も削除もしない", async () => {
     const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
+    expect(mocks.completeDocument).not.toHaveBeenCalled();
+    expect(mocks.discardTranslatingDocument).not.toHaveBeenCalled();
     expect(mocks.saveDocument).not.toHaveBeenCalled();
     expect(events.at(-1)).toMatchObject({ documentId: null, saveFailed: false });
   });
 
-  it.each(["incomplete", "failed", "aborted"] as const)("最後まで終わらなければ(%s)保存しない", async (status) => {
+  it("予約で断られたら(429)、行を作らず、削除もしない", async () => {
     mocks.getSession.mockResolvedValue(SESSION);
-    mocks.runTranslation.mockImplementation(runsTo(okResult({ status })));
-    await readEvents(await call({ title: "t", text: TEXT }));
-    expect(mocks.saveDocument).not.toHaveBeenCalled();
+    mocks.runTranslation.mockResolvedValue({ ok: false, reason: "personal" });
+    const res = await call({ title: "t", text: TEXT });
+    expect(res.status).toBe(429);
+    await Promise.all(mocks.afterTasks);
+    expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
+    expect(mocks.discardTranslatingDocument).not.toHaveBeenCalled();
   });
 
-  it("文が1つもなければ保存しない", async () => {
+  it.each(["incomplete", "failed", "aborted"] as const)(
+    "最後まで終わらなければ(%s)、完了にせず、行を消してから done を送る",
+    async (status) => {
+      mocks.getSession.mockResolvedValue(SESSION);
+      mocks.runTranslation.mockImplementation(runsTo(okResult({ status })));
+      const res = await call({ title: "t", text: TEXT });
+      const events = await readEvents(res);
+      expect(mocks.completeDocument).not.toHaveBeenCalled();
+      expect(mocks.discardTranslatingDocument).toHaveBeenCalledTimes(1);
+      expect(mocks.discardTranslatingDocument).toHaveBeenCalledWith("u1", 7);
+      expect(events.at(-1)).toMatchObject({ type: "done", status, documentId: null, saveFailed: false });
+    }
+  );
+
+  it("文が1つもなければ、完了にせず行を消す", async () => {
     mocks.getSession.mockResolvedValue(SESSION);
     mocks.runTranslation.mockImplementation(runsTo(okResult({ sentences: [] })));
     await readEvents(await call({ title: "t", text: TEXT }));
-    expect(mocks.saveDocument).not.toHaveBeenCalled();
+    expect(mocks.completeDocument).not.toHaveBeenCalled();
+    expect(mocks.discardTranslatingDocument).toHaveBeenCalledWith("u1", 7);
   });
 
-  it("保存に失敗しても、done は送る(saveFailed: true)", async () => {
-    mocks.getSession.mockResolvedValue(SESSION);
-    mocks.saveDocument.mockRejectedValue(new Error("db down"));
-    const events = await readEvents(await call({ title: "t", text: TEXT }));
-    expect(events.at(-1)).toMatchObject({ type: "done", documentId: null, saveFailed: true });
-  });
-
-  it("文が保存の上限を超えていたら、保存せずに saveFailed: true", async () => {
+  it("文が保存の上限を超えていたら、行を消して saveFailed: true", async () => {
     mocks.getSession.mockResolvedValue(SESSION);
     mocks.runTranslation.mockImplementation(
       runsTo(okResult({ sentences: [{ original: "a".repeat(2_001), translation: "訳" }] }))
     );
     const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(mocks.completeDocument).not.toHaveBeenCalled();
+    expect(mocks.discardTranslatingDocument).toHaveBeenCalledWith("u1", 7);
+    expect(events.at(-1)).toMatchObject({ saveFailed: true });
+  });
+
+  it("完了の書き込みに失敗したら、行を消して saveFailed: true", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.completeDocument.mockRejectedValue(new Error("db down"));
+    const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(mocks.discardTranslatingDocument).toHaveBeenCalledWith("u1", 7);
+    expect(events.at(-1)).toMatchObject({ type: "done", documentId: null, saveFailed: true });
+  });
+
+  it("翻訳中に行が消されていたら(完了にできなかったら)、documentId は null、saveFailed は false", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.completeDocument.mockResolvedValue(false);
+    const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(events.at(-1)).toMatchObject({ documentId: null, saveFailed: false });
+  });
+
+  it("予約の後に想定外の例外が出たら、行を消す", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.runTranslation.mockImplementation(async (input: RunInput) => {
+      input.onReserved?.();
+      throw new Error("boom");
+    });
+    const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(events.at(-1)).toMatchObject({ type: "error" });
+    expect(mocks.discardTranslatingDocument).toHaveBeenCalledWith("u1", 7);
+  });
+
+  it("行の削除に失敗しても、done は送る", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.runTranslation.mockImplementation(runsTo(okResult({ status: "failed" })));
+    mocks.discardTranslatingDocument.mockRejectedValue(new Error("db down"));
+    const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
+  });
+
+  it("翻訳中の行を作れなかったら、翻訳は続け、最後にまとめて保存する", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.createTranslatingDocument.mockRejectedValue(new Error("db down"));
+    const events = await readEvents(await call({ title: "My title", text: TEXT }));
+    expect(mocks.completeDocument).not.toHaveBeenCalled();
+    expect(mocks.discardTranslatingDocument).not.toHaveBeenCalled();
+    expect(mocks.saveDocument).toHaveBeenCalledWith({
+      userId: "u1",
+      title: "My title",
+      sourceType: "paste",
+      rawText: TEXT,
+      sentences: SENTENCES_SAVED,
+    });
+    expect(events.at(-1)).toMatchObject({ documentId: 42, saveFailed: false });
+  });
+
+  it("翻訳中の行を作れず、最後のまとめての保存も失敗したら、saveFailed: true", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    mocks.createTranslatingDocument.mockRejectedValue(new Error("db down"));
+    mocks.saveDocument.mockRejectedValue(new Error("db down"));
+    const events = await readEvents(await call({ title: "t", text: TEXT }));
+    expect(events.at(-1)).toMatchObject({ type: "done", documentId: null, saveFailed: true });
+  });
+
+  it("原文が保存の上限を超えるなら、行を作らない(消すと決まっている行を作らない)", async () => {
+    mocks.getSession.mockResolvedValue(SESSION);
+    const fileData = Buffer.from(`${" ".repeat(200_001)}${TEXT}`, "utf-8").toString("base64");
+    const events = await readEvents(await call({ title: "a.txt", fileName: "a.txt", fileData }));
+    expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
     expect(mocks.saveDocument).not.toHaveBeenCalled();
     expect(events.at(-1)).toMatchObject({ saveFailed: true });
   });
 
   it("翻訳チケットのヘッダーは見ない(セッションで保存先を決める)", async () => {
     await readEvents(await call({ title: "t", text: TEXT }, { "x-translation-ticket": "anything" }));
+    expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
     expect(mocks.saveDocument).not.toHaveBeenCalled();
+  });
+
+  it("翻訳中とみなす時間(6分)は、関数の最長時間(maxDuration)より長い", async () => {
+    const { STALE_TRANSLATING_SECONDS } = await vi.importActual<typeof import("@/lib/documents")>(
+      "@/lib/documents"
+    );
+    expect(STALE_TRANSLATING_SECONDS).toBeGreaterThan(maxDuration);
   });
 });
 
@@ -412,7 +546,7 @@ describe("画面との通信が切れたとき", () => {
 
     gate.resolve();
     await Promise.all(mocks.afterTasks);
-    expect(mocks.saveDocument).toHaveBeenCalledTimes(1);
+    expect(mocks.completeDocument).toHaveBeenCalledTimes(1);
     expect(console.error).not.toHaveBeenCalledWith("Translation stream error:", expect.anything());
   });
 });

@@ -1,11 +1,19 @@
 // 翻訳API。本文かファイルを1回で受け取り、サーバーの中で全部のチャンクを翻訳する。
 // 使用量を予約できたら 200 を返し、進み具合を NDJSON で流して、最後に全部の文をまとめて返す。
-// 画面との通信が切れても、翻訳は最後まで続ける。ログイン中で最後まで終われば、履歴に保存する。
+// 画面との通信が切れても、翻訳は最後まで続ける。
+// ログイン中なら、予約が通った時点で履歴に「翻訳中」の行を作り、全部訳せたら文を入れて完了にする。
+// 訳せなければ、その行を消す(抜けのある翻訳は履歴に残さない)。
 
 import { NextRequest, NextResponse, after } from "next/server";
 import { auth } from "@/lib/auth";
-import { fitsDocumentLimits, MAX_TITLE_CHARS } from "@/lib/document-limits";
-import { saveDocument, type SaveDocumentInput } from "@/lib/documents";
+import { fitsDocumentLimits, MAX_RAW_TEXT_CHARS, MAX_TITLE_CHARS } from "@/lib/document-limits";
+import {
+  completeDocument,
+  createTranslatingDocument,
+  discardTranslatingDocument,
+  saveDocument,
+  type SaveDocumentInput,
+} from "@/lib/documents";
 import { cleanText, splitIntoChunks } from "@/lib/llm";
 import { extractTextFromPDF, extractTextFromTXT } from "@/lib/pdf-parser";
 import { encodeEvent, type TranslationEvent } from "@/lib/translation-events";
@@ -98,10 +106,14 @@ function createEventStream() {
   };
 }
 
-// 引数: 翻訳の結果、保存先のユーザー(未ログインなら null)、題名・入力の種類・原文 / 返り値: 保存した教材の id と、保存に失敗したか
+// 引数: 翻訳の結果、保存先のユーザー(未ログインなら null)、翻訳中の行の id(作っていなければ null)、
+//       題名・入力の種類・原文 / 返り値: 保存した教材の id と、保存に失敗したか
+// 翻訳中の行があれば、それを完了にする。行を作れていなければ(DB の一時的な失敗など)、ここでまとめて保存する。
+// 完了にできなかった翻訳中の行は、呼び出し側が消す
 async function saveIfComplete(
   result: Extract<RunResult, { ok: true }>,
   userId: string | null,
+  rowId: number | null,
   doc: Omit<SaveDocumentInput, "userId" | "sentences">
 ): Promise<{ documentId: number | null; saveFailed: boolean }> {
   if (result.status !== "complete" || !userId || result.sentences.length === 0) {
@@ -117,7 +129,12 @@ async function saveIfComplete(
     return { documentId: null, saveFailed: true };
   }
   try {
-    return { documentId: await saveDocument({ ...doc, userId, sentences }), saveFailed: false };
+    if (rowId === null) {
+      return { documentId: await saveDocument({ ...doc, userId, sentences }), saveFailed: false };
+    }
+    // false なら、翻訳中に本人が消した(または後片付けで消えた)。保存しなかったことは失敗ではない
+    const completed = await completeDocument(userId, rowId, sentences);
+    return { documentId: completed ? rowId : null, saveFailed: false };
   } catch (error) {
     console.error("Failed to save translated document:", error);
     return { documentId: null, saveFailed: true };
@@ -155,6 +172,24 @@ export async function POST(request: NextRequest) {
     const chunks = splitIntoChunks(cleaned);
 
     const events = createEventStream();
+
+    // 履歴の翻訳中の行(ログイン中だけ)。翻訳ループは作成を待たずに進むので、Promise を持っておき、
+    // 最後に必ず待ってから、完了にするか消すかを決める(短い文では翻訳のほうが先に終わるため)
+    let documentRow: Promise<number | null> | null = null;
+    let rowSettled = false;
+    // 引数: なし / 返り値: なし(まだ完了にも削除にもしていない翻訳中の行を消す。失敗してもログだけ)
+    const discardRow = async () => {
+      if (rowSettled || !documentRow || !userId) return;
+      rowSettled = true;
+      const rowId = await documentRow;
+      if (rowId === null) return;
+      try {
+        await discardTranslatingDocument(userId, rowId);
+      } catch (error) {
+        console.error("Failed to discard translating document:", error);
+      }
+    };
+
     let started = false;
     const sendStart = () => {
       if (started) return;
@@ -175,6 +210,19 @@ export async function POST(request: NextRequest) {
       subject,
       deadlineAt,
       onReserved: () => {
+        // 原文が保存の上限を超えるなら、消すと決まっている行は作らない
+        if (userId && rawText.length <= MAX_RAW_TEXT_CHARS) {
+          documentRow = createTranslatingDocument({
+            userId,
+            title: input.title,
+            sourceType: input.sourceType,
+            rawText,
+          }).catch((error) => {
+            // 翻訳は続け、最後にまとめて保存する(saveIfComplete)
+            console.error("Failed to create translating document:", error);
+            return null;
+          });
+        }
         sendStart();
         markReserved();
       },
@@ -192,11 +240,15 @@ export async function POST(request: NextRequest) {
         const result = await run;
         if (!result.ok) return; // 予約の失敗は、下で 429 として返す
         sendStart();
-        const saved = await saveIfComplete(result, userId, {
+        const rowId = documentRow ? await documentRow : null;
+        const saved = await saveIfComplete(result, userId, rowId, {
           title: input.title,
           sourceType: input.sourceType,
           rawText,
         });
+        if (saved.documentId !== null) rowSettled = true;
+        // 訳せなかった翻訳の行は、結果を知らせる前に消す(履歴に「翻訳中」が残って見えないように)
+        await discardRow();
         events.send({
           type: "done",
           status: result.status,
@@ -209,6 +261,8 @@ export async function POST(request: NextRequest) {
         console.error("Translation stream error:", error);
         events.send({ type: "error", error: ERROR_MESSAGE });
       } finally {
+        // どの経路でも、完了にできなかった行は消す(上で消していれば何もしない)
+        await discardRow();
         clearInterval(ping);
         events.close();
         release();

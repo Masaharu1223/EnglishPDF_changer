@@ -1,4 +1,5 @@
 // 履歴一覧ページ。ログイン中のユーザーが保存した教材を新しい順に一覧表示する。
+// 翻訳中のもの(サーバーで翻訳が続いているもの)は、文の数の代わりに「翻訳中」と出す。
 
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -47,7 +48,12 @@ export default async function HistoryPage() {
                 >
                   <p className="text-gray-900 font-medium truncate">{doc.title}</p>
                   <p className="text-sm text-gray-500 mt-1">
-                    {doc.sentenceCount}文 · {formatDateTimeJST(doc.createdAt)}
+                    {doc.status === "translating" ? (
+                      <span className="text-blue-600">翻訳中</span>
+                    ) : (
+                      `${doc.sentenceCount}文`
+                    )}{" "}
+                    · {formatDateTimeJST(doc.createdAt)}
                   </p>
                 </Link>
               </li>
