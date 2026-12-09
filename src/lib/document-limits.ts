@@ -1,4 +1,4 @@
-// 履歴に保存できる文書の大きさの上限。保存APIと、翻訳チケットの発行で共用する。
+// 履歴に保存できる文書の大きさの上限。翻訳 API(/api/translations)が保存の前に確かめる。
 
 export const MAX_RAW_TEXT_CHARS = 200_000;
 export const MAX_TITLE_CHARS = 200;

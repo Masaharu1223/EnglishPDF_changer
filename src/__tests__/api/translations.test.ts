@@ -515,12 +515,6 @@ describe("履歴への保存", () => {
     expect(events.at(-1)).toMatchObject({ saveFailed: true });
   });
 
-  it("翻訳チケットのヘッダーは見ない(セッションで保存先を決める)", async () => {
-    await readEvents(await call({ title: "t", text: TEXT }, { "x-translation-ticket": "anything" }));
-    expect(mocks.createTranslatingDocument).not.toHaveBeenCalled();
-    expect(mocks.saveDocument).not.toHaveBeenCalled();
-  });
-
   it("翻訳中とみなす時間(6分)は、関数の最長時間(maxDuration)より長い", async () => {
     const { STALE_TRANSLATING_SECONDS } = await vi.importActual<typeof import("@/lib/documents")>(
       "@/lib/documents"

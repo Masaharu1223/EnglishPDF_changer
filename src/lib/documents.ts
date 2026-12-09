@@ -7,7 +7,6 @@
 
 import type { PoolClient } from "@neondatabase/serverless";
 import { getPool } from "./db";
-import { consumeTicketForSave } from "./translation-ticket";
 
 export interface SaveDocumentSentence {
   position: number;
@@ -74,30 +73,6 @@ export async function saveDocument(input: SaveDocumentInput): Promise<number> {
   try {
     await client.query("BEGIN");
     const id = await insertDocument(client, input);
-    await client.query("COMMIT");
-    return id;
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-}
-
-// 引数: 翻訳チケット、保存する文書の内容(ユーザーID以外) / 返り値: 作成した文書のID(チケットが使えなければ null)
-export async function saveDocumentWithTicket(
-  ticket: string,
-  input: Omit<SaveDocumentInput, "userId">
-): Promise<number | null> {
-  const client = await getPool().connect();
-  try {
-    await client.query("BEGIN");
-    const userId = await consumeTicketForSave(client, ticket, input.rawText);
-    if (!userId) {
-      await client.query("ROLLBACK");
-      return null;
-    }
-    const id = await insertDocument(client, { ...input, userId });
     await client.query("COMMIT");
     return id;
   } catch (error) {

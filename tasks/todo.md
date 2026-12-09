@@ -467,7 +467,8 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
   - 6 ログアウト: 結果は出て、documents の行は増えなかった
   - 7 以前の教材: 文の一覧と削除ボタンが出る(削除は確認ダイアログが出るので押していない。自動テストで確認済み)
   - サーバーのログにエラーなし
-- [ ] 9. 本番 DB に 0006 を適用(ユーザーの承認を得てから。アプリのデプロイより先)→ PR → マージ(ユーザー)
+- [x] 9. 本番 DB に 0006 を適用(ユーザーの承認を得てから。アプリのデプロイより先)→ PR → マージ(ユーザー)
+  - 2026-12-09: 本番 DB に 0006 を適用(既存6件は complete)→ #71 をマージ(e92d69d、本番デプロイ成功)。途中で CI の audit が dompurify で落ちたので #72 で直した
   - 戻すとき: アプリを先に戻し、`delete from documents where status = 'translating'` を流す(古いコードは translating を「0文」として出すため)。列は残してよい
 
 ## PR 4 で確認したいこと(2026-12-08: A〜D は案どおりで実装。手元で動かして確かめる)
@@ -475,3 +476,32 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
 - B. 6分を過ぎた行を消すタイミング。案: 翻訳を始めるとき(architect の推し)。表示は SQL の絞り込みで決めるので、消すのは後片付けだけ。履歴を開いたとき(GET)に消すと、読むだけの処理が書き込みになり、先読みでも走るため避ける。欠点は、そのあと翻訳しない人の見えない行が残ること(1件は最大で約3万字。個人の規模なら問題ない)。
 - C. 通信が切れたときの文言(ログイン中)。案: 「通信が切れたため、ここでは結果を表示できませんでした。翻訳はこのまま進みます。履歴を開くと「翻訳中」と表示され、最後まで翻訳できればそのまま履歴に残ります。履歴から消えていた場合は、もう一度お試しください。」
 - D. 翻訳中の行を作るのに失敗したとき。案: 翻訳は続け、最後に今の保存(saveDocument)で保存する(当初の「保存しない」から変更。ほとんどが一時的な DB のエラーで、使用量は払い済みのため)。
+
+## PR 5: 古い翻訳の流れの片付け(ブランチ `chore/remove-old-translate-flow`)
+目的: PR 3 で画面が `/api/translations` だけを使うようになったので、使わなくなった古い API と翻訳チケットを消す。コードを読む人が、どれが今の流れか迷わないようにするため。
+
+消すもの
+- [x] 1. API
+  - 1a. `src/app/api/process/route.ts`(split とチャンクごとの translate)
+  - 1b. `src/app/api/extract/route.ts`(ファイルから本文を取り出す)
+  - 1c. `src/app/api/documents/route.ts`(POST での保存。ファイルごと消す。削除の `documents/[id]` は残す)
+- [x] 2. 翻訳チケット(#54)
+  - 2a. `src/lib/translation-ticket.ts`、`src/lib/translation-ticket-response.ts`
+  - 2b. `src/lib/documents.ts` の `saveDocumentWithTicket`(と `consumeTicketForSave` の import)
+- [x] 3. テスト: `api/process.test.ts`、`api/translation-ticket-routes.test.ts`、`unit/translation-ticket-pure.test.ts`、`integration/translation-ticket-db.test.ts`。`api/translations.test.ts` の「チケットのヘッダーは見ない」も消す
+- [x] 4. 消したあとに使われなくなった関数・export がないか確かめる(`usage.ts` の `*InTransaction`、`llm.ts`、`document-limits.ts` など)。使われなくなったものは消すか、export を外す
+- [x] 5. DB: `translation_tickets` の表を消すマイグレーション `0007_drop_translation_tickets.sql`(下の A)
+- [x] 6. 文書: `README.md`(翻訳 API の説明)、`docs/design-notes.md`(消したものの節)、`docs/qa.md`(下の B)、コメントの「/api/process と共用」などの言い回し
+- [x] 7. 型チェック・lint・単体・DB 統合・ビルド → code-reviewer
+- [x] 8. 手元で確認(`next start`、テスト用ブランチ): 貼り付け・ファイルの翻訳、履歴、削除、使用量の表示が今までどおり動く。消した API が 404 になる
+  - 2026-12-09: 型チェック・lint・単体 274件・DB 統合 44件・ビルドは通過。テスト用ブランチに 0007 を適用済み。
+  - 消した3つの API は 404。`/api/usage`、`/history`、`/` は 200。ログアウトのまま貼り付けた英文を翻訳でき、使用量も減った(Chrome のログインが切れていたので、ログイン中の保存は確かめていない。保存の処理は変えていない)
+  - code-reviewer: HIGH / MEDIUM なし。LOW 2件(qa.md の「消す予定」、0007 のあとは前のコードに戻せないことの注記)を直した
+- [ ] 9. PR → マージ(ユーザー)→ 本番 DB に 0007 を適用(下の A)
+
+## PR 5 で確認したいこと(2026-12-09: A・B とも案どおり)
+- A. `translation_tickets` の表も消すか。案: 消す。
+  - マイグレーション 0007 を PR に入れる。表はチケットの使い捨ての値(ハッシュ)だけで、24時間で期限が切れる。本番は 11/12 の時点で0件。
+  - 順番は 0006 と逆で、「アプリをデプロイ(表を使わなくなる)→ 本番 DB に 0007」。先に表を消すと、今の本番のコードが残っている間に、古い API が呼ばれたときに 500 になるため。
+  - 本番に流すのは、マージのあとに改めて承認をもらってから。
+- B. `docs/qa.md` の古い流れの説明(アップロード〜翻訳の手順、`/api/extract` と `/api/process`)。案: 書き直さず、該当の節の先頭に「PR 5 で消した。今は `/api/translations` を1回呼ぶ」と注記する。質問と回答の記録なので、当時の説明は残すため。
