@@ -7,7 +7,6 @@ export interface UsageLimits {
   userChars: number;
   othersTotalChars: number;
   ownerChars: number;
-  maxTranslateChunkChars: number;
   lockTimeoutMs: number;
   minChargeChars: number;
 }
@@ -30,7 +29,6 @@ export function getUsageLimits(): UsageLimits {
     userChars: readLimit("USAGE_LIMIT_USER_CHARS", 30_000),
     othersTotalChars: readLimit("USAGE_LIMIT_OTHERS_TOTAL_CHARS", 100_000),
     ownerChars: readLimit("USAGE_LIMIT_OWNER_CHARS", 100_000),
-    maxTranslateChunkChars: readLimit("MAX_TRANSLATE_CHUNK_CHARS", 2_000),
     lockTimeoutMs: readLimit("USAGE_LOCK_TIMEOUT_MS", 5_000),
     minChargeChars: readLimit("USAGE_MIN_CHARGE_CHARS", 500),
   };
