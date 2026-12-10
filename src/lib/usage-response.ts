@@ -1,4 +1,4 @@
-// 使用量の上限や混み合いで断るときの 429 の応答。/api/process と /api/translations で共用する。
+// 使用量の上限や混み合いで断るときの 429 の応答。/api/translations から使う。
 
 import { NextResponse } from "next/server";
 import { BUSY_MESSAGE, limitMessage, nextResetAtIso, type UsageSubject } from "@/lib/usage";

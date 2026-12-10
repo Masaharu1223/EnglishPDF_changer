@@ -86,13 +86,13 @@ export type ReserveResult =
   | { ok: false; reason: "personal" | "pool" | "busy" };
 
 // 引数: 捕まえたエラー / 返り値: ロック待ち切れまたはデッドロックによる失敗かの真偽値
-export function isBusyError(error: unknown): boolean {
+function isBusyError(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   return code === "55P03" || code === "40P01";
 }
 
 // 引数: ロック待ちの最大時間(ミリ秒) / 返り値: ロック待ち時間を設定する BEGIN のSQL文
-export function beginWithLockTimeout(lockTimeoutMs: number): string {
+function beginWithLockTimeout(lockTimeoutMs: number): string {
   if (!Number.isInteger(lockTimeoutMs) || lockTimeoutMs <= 0) {
     throw new Error("lockTimeoutMs must be a positive integer");
   }
@@ -100,7 +100,7 @@ export function beginWithLockTimeout(lockTimeoutMs: number): string {
 }
 
 // 引数: 開始済みのトランザクション、使用量の対象、種類、予約する量 / 返り値: 予約の成否(失敗時は呼び出し側が ROLLBACK する)
-export async function reserveUsageInTransaction(
+async function reserveUsageInTransaction(
   client: PoolClient,
   subject: UsageSubject,
   kind: UsageKind,
@@ -151,7 +151,7 @@ export async function reserveUsage(
 }
 
 // 引数: 開始済みのトランザクション、予約情報、戻す量(省略時は予約した全額) / 返り値: なし(使用量から戻す)
-export async function refundUsageInTransaction(
+async function refundUsageInTransaction(
   client: PoolClient,
   reservation: Reservation,
   amount: number = reservation.amount

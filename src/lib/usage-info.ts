@@ -1,5 +1,5 @@
 // 画面に返す利用状況(今日の残り翻訳文字数と、使える機能)を組み立てる。
-// /api/usage と、翻訳チケットの発行のレスポンスで共用する。
+// /api/usage のレスポンスに使う。
 
 import { isFeatureAllowed } from "@/lib/access";
 import { getUsageLimits } from "@/lib/usage-limits";
