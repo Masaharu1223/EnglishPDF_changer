@@ -14,7 +14,6 @@ describe("getUsageLimits", () => {
       userChars: 30_000,
       othersTotalChars: 100_000,
       ownerChars: 100_000,
-      maxTranslateChunkChars: 2_000,
       lockTimeoutMs: 5_000,
       minChargeChars: 500,
     });
@@ -34,10 +33,8 @@ describe("getUsageLimits", () => {
 
   it("正の整数なら、環境変数で上書きできる", () => {
     vi.stubEnv("USAGE_LIMIT_ANON_IP_CHARS", "5000");
-    vi.stubEnv("MAX_TRANSLATE_CHUNK_CHARS", "1500");
     const limits = getUsageLimits();
     expect(limits.anonIpChars).toBe(5000);
-    expect(limits.maxTranslateChunkChars).toBe(1500);
   });
 
   it.each(["abc", "-1", "0", "1.5", "", "   ", "NaN", "Infinity"])(
