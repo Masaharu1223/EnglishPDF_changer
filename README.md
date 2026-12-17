@@ -38,7 +38,9 @@ Google ログインすると、処理結果(抽出した文とその翻訳)が N
 
 | 変数 | 用途 |
 |---|---|
-| `ANTHROPIC_API_KEY` | 翻訳(Claude API)用キー |
+| `ANTHROPIC_FEDERATION_RULE_ID` | 翻訳(Claude API)の認証に使うルールの ID(`fdrl_` で始まる)。API キーは使わない(後述「Claude の認証」) |
+| `ANTHROPIC_ORGANIZATION_ID` | Anthropic の組織の ID |
+| `ANTHROPIC_SERVICE_ACCOUNT_ID` | このアプリ用のサービスアカウントの ID(`svac_` で始まる)。ルールが1つのサービスアカウントだけを対象にしていれば、なくても動く |
 | `ANTHROPIC_MODEL` | （任意）翻訳モデルの上書き。既定 `claude-haiku-4-5-20251001` |
 | `ELEVENLABS_API_KEY` | 音声合成(ElevenLabs)用キー |
 | `ELEVENLABS_VOICE_ID` | （任意）ElevenLabsのボイスID。未設定時はコード内既定値を使用 |
@@ -66,6 +68,23 @@ Vercel では、この2つを **Production だけ** に置く(Preview・Developm
 - Preview のデプロイは、ブランチを push するたびに作られ、作業中のコードや、そのブランチで入れた依存パッケージが動く。そこに所有者の接続文字列を渡すと、コードの誤りで本番 DB を壊したり、悪意のあるパッケージに接続文字列を読まれて外に送られたりするおそれがある。
 - アプリの実行時コードは、どちらも読まない(読むのは権限を絞った `DATABASE_URL_APP` だけ)。そのため本来は Production にも要らないが、Neon との連携で入った変数の場合、消すと連携の動きに影響することがあるので、少なくとも Production だけに絞っている。
 - 必要な場所に、必要な分だけ権限を渡す(最小権限)という考え方による。
+
+### Claude の認証(OIDC フェデレーション)
+
+翻訳で Claude を呼ぶときは、API キーを使わない。Vercel が関数に渡す ID トークン(JWT)を、Claude の Workload Identity Federation で、短い時間だけ使えるアクセストークンに交換して使う。交換、トークンの保持、切れる前の取り直しは SDK(`@anthropic-ai/sdk`)がやる。
+
+- 期限のない秘密の値を、Vercel にも `.env.local` にも置かずに済む。漏れても、被害はトークンの期限(10分)までで終わる。
+- 環境変数に置くのは、ルール・組織・サービスアカウントの ID だけで、どれも秘密ではない。
+
+最初に1回だけ、Claude Console の Settings → Workload identity で次を作る(組織の管理者の権限が要る)。
+
+1. 発行元(Custom OIDC): Vercel のプロジェクト設定にある OIDC の発行元の URL(トークンの `iss` と同じ値)
+2. サービスアカウント: このアプリ用
+3. ルール: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:production` と `…:environment:development` のトークンだけを通す。有効期間は 600 秒。対象は、上のサービスアカウント1つと、ワークスペース1つに絞る(アプリはワークスペースの ID を渡さないため、複数を対象にすると交換が失敗する)
+
+作った ID は、Vercel の Production と Development に置く(Preview には置かない。Preview には DB の接続先もなく、ルールでも通さない)。
+
+手元で動かすときは、Vercel CLI で `vercel login` と `vercel link` をしておく。`@vercel/oidc` が、そのログイン情報から開発用の ID トークンを取ってくる(約12時間で切れたら、自動で取り直す)。`vercel env pull` は `.env.local` を丸ごと上書きするので使わない。
 
 ## 主要コマンド
 
@@ -110,7 +129,8 @@ Vercel では、この2つを **Production だけ** に置く(Preview・Developm
 - Node.js 24.x(`.nvmrc` と `package.json` の `engines` で固定。手元は `nvm use`、CI は `.nvmrc`、本番の Vercel は `engines` を読む。`package-lock.json` を使用。npm 想定。`scripts/migrate.mjs` が Node 標準の `--env-file` を使う)
 - Neonプロジェクト(DB用)
 - Google CloudのOAuthクライアント(Googleログイン用)
-- Anthropic・ElevenLabsのAPIキー
+- Anthropic の Workload identity の設定(上記「Claude の認証」)と、Vercel CLI(`npm i -g vercel`)
+- ElevenLabsのAPIキー
 
 ### 1. リポジトリをクローンし依存パッケージをインストール
 
@@ -139,7 +159,14 @@ Google Cloud Consoleで「Google Auth Platform」→「クライアント」か�
 cp .env.example .env.local
 ```
 
-`.env.local` を編集し、上記「必要な環境変数」のうち `DATABASE_URL_APP` 以外(`ANTHROPIC_API_KEY`・`ELEVENLABS_API_KEY`・`DATABASE_URL`・`DATABASE_URL_UNPOOLED`・`GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`)を入力する。`BETTER_AUTH_SECRET` は `openssl rand -base64 32` で生成した値を、`BETTER_AUTH_URL` には `http://localhost:3000` を設定する。`DATABASE_URL_APP` は空のままでよい(次のステップで自動生成される)。
+`.env.local` を編集し、上記「必要な環境変数」のうち `DATABASE_URL_APP` 以外(`ANTHROPIC_FEDERATION_RULE_ID`・`ANTHROPIC_ORGANIZATION_ID`・`ANTHROPIC_SERVICE_ACCOUNT_ID`・`ELEVENLABS_API_KEY`・`DATABASE_URL`・`DATABASE_URL_UNPOOLED`・`GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`)を入力する。`BETTER_AUTH_SECRET` は `openssl rand -base64 32` で生成した値を、`BETTER_AUTH_URL` には `http://localhost:3000` を設定する。`DATABASE_URL_APP` は空のままでよい(次のステップで自動生成される)。
+
+あわせて、Claude の認証のために、リポジトリのフォルダで次を実行する(`.vercel/` ができる。Git には入らない)。
+
+```bash
+vercel login
+vercel link
+```
 
 ### 5. DBマイグレーションを実行
 
@@ -184,7 +211,11 @@ Vercelの環境変数に `BETTER_AUTH_SECRET` が設定されていないか、�
 
 ### 翻訳実行時にエラーが返る
 
-`ANTHROPIC_API_KEY` が未設定、または無効になっていないか確認する。
+サーバーのログに出ているエラーで見分ける。
+
+- `ANTHROPIC_FEDERATION_RULE_ID is not set` など: その環境変数が未設定。Vercel では、変えたあとに Redeploy が要る。
+- `Token exchange failed with status 401`: Claude Console のルールに合わない(発行元の URL、`sub` の条件、環境)。理由は Claude Console の認証の履歴に出る。
+- `The 'x-vercel-oidc-token' header is missing` や、Vercel のトークンを取れないというエラー(手元): `vercel login` と `vercel link` をし直す。
 
 ### ログイン後にリダイレクトエラーになる
 

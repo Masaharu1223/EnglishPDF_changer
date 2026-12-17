@@ -1,18 +1,32 @@
-// Claude呼び出し(processChunk)、出力上限(maxTokensFor)、文章の分割(splitIntoChunks)をテストする。
+// Claude呼び出し(processChunk)、出力上限(maxTokensFor)、文章の分割(splitIntoChunks)、認証の設定をテストする。
 // Anthropic SDK は偽物に差し替え、課金されたかもしれない失敗とそうでない失敗の区別を確かめる。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
-  process.env.ANTHROPIC_API_KEY = "test-key";
+  // 環境変数に API キーがあっても使われないことを確かめるため、わざと入れておく
+  process.env.ANTHROPIC_API_KEY = "test-key-that-must-not-be-used";
   class APIConnectionError extends Error {}
-  return { create: vi.fn(), APIConnectionError };
+  return {
+    create: vi.fn(),
+    APIConnectionError,
+    clientOptions: [] as unknown[],
+    oidcFederationProvider: vi.fn(),
+    getVercelOidcToken: vi.fn(),
+  };
 });
 vi.mock("@anthropic-ai/sdk", () => ({
   default: class {
     static APIConnectionError = mocks.APIConnectionError;
     messages = { create: mocks.create };
+    constructor(options: unknown) {
+      mocks.clientOptions.push(options);
+    }
   },
 }));
+vi.mock("@anthropic-ai/sdk/lib/credentials/oidc-federation", () => ({
+  oidcFederationProvider: mocks.oidcFederationProvider,
+}));
+vi.mock("@vercel/oidc", () => ({ getVercelOidcToken: mocks.getVercelOidcToken }));
 
 import { ClaudeResponseError, cleanText, maxTokensFor, processChunk, splitIntoChunks } from "@/lib/llm";
 
@@ -98,6 +112,69 @@ describe("processChunk", () => {
     const err = await processChunk("Hello.").catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(ClaudeResponseError);
+  });
+
+  it("認証の失敗(トークンを交換できない)は ClaudeResponseError ではない(Claude に依頼する前なので未課金)", async () => {
+    mocks.create.mockRejectedValue(new Error("Token exchange failed with status 401"));
+    const err = await processChunk("Hello.").catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ClaudeResponseError);
+  });
+});
+
+// この describe の中のテストは、書いた順に動くことを前提にしている。
+// 認証の設定は、最初に成功したときに1回だけ作られて、そのあとは使い回されるため。
+describe("Claude の認証: API キーではなく OIDC フェデレーションを使う", () => {
+  type Credentials = (opts?: { forceRefresh?: boolean }) => Promise<unknown>;
+  // 引数: なし / 返り値: SDK のクライアントに渡された、アクセストークンを用意する関数
+  const credentials = () => (mocks.clientOptions[0] as { credentials: Credentials }).credentials;
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("クライアントは1回だけ作り、API キーと authToken に null を明示する(環境変数の API キーに負けない)", () => {
+    expect(mocks.clientOptions).toHaveLength(1);
+    expect(mocks.clientOptions[0]).toMatchObject({
+      apiKey: null,
+      authToken: null,
+      baseURL: "https://api.anthropic.com",
+    });
+    expect(credentials()).toBeTypeOf("function");
+  });
+
+  it("ルールの ID がなければ、何が足りないか分かるエラーで失敗し、交換の設定は作らない", async () => {
+    vi.stubEnv("ANTHROPIC_FEDERATION_RULE_ID", "");
+    vi.stubEnv("ANTHROPIC_ORGANIZATION_ID", "org-test");
+    await expect(credentials()()).rejects.toThrow("ANTHROPIC_FEDERATION_RULE_ID is not set");
+    expect(mocks.oidcFederationProvider).not.toHaveBeenCalled();
+  });
+
+  it("ID がそろっていれば、その値と Vercel の ID トークンで交換し、アクセストークンを返す", async () => {
+    vi.stubEnv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test");
+    vi.stubEnv("ANTHROPIC_ORGANIZATION_ID", "org-test");
+    vi.stubEnv("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_test");
+    const provider = vi.fn().mockResolvedValue({ token: "access-token", expiresAt: 1_800_000_000 });
+    mocks.oidcFederationProvider.mockReturnValue(provider);
+    mocks.getVercelOidcToken.mockResolvedValue("vercel-jwt");
+
+    await expect(credentials()({ forceRefresh: true })).resolves.toEqual({
+      token: "access-token",
+      expiresAt: 1_800_000_000,
+    });
+    expect(provider).toHaveBeenCalledWith({ forceRefresh: true });
+
+    const config = mocks.oidcFederationProvider.mock.calls[0][0];
+    expect(config).toMatchObject({
+      federationRuleId: "fdrl_test",
+      organizationId: "org-test",
+      serviceAccountId: "svac_test",
+      baseURL: "https://api.anthropic.com",
+    });
+    await expect(config.identityTokenProvider()).resolves.toBe("vercel-jwt");
+
+    // 2回目からは、交換の設定を作り直さずに使い回す
+    await credentials()();
+    expect(mocks.oidcFederationProvider).toHaveBeenCalledTimes(1);
+    expect(provider).toHaveBeenCalledTimes(2);
   });
 });
 
