@@ -528,7 +528,7 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
 - [x] 2. `src/lib/llm.ts`: `apiKey: null` と `credentials: oidcFederationProvider({ identityTokenProvider: () => getVercelOidcToken(), ... })` で作る。ID が足りないときは、起動時ではなく呼んだときに分かりやすいエラーにする
 - [x] 3. テスト: クライアントを OIDC の設定で作ること、`apiKey` を使わないことを単体テストで確かめる。SDK を上げても既存のテストが通ること
 - [x] 4. 文書: README の環境変数の表と手順、`.env.example`、`docs/design-notes.md`(理由と、戻し方)
-  - 2026-12-17: SDK は 0.137.0、`@vercel/oidc` は 4.0.9。足した依存が連れてきた cross-spawn(重大)と、SDK を上げて本番扱いになった ws(高)を、公開から2週間以上の版に上げた(`npm update --before`)。main に元からある vite・semver は別の PR(#76)
+  - 2026-12-17: SDK は 0.137.0、`@vercel/oidc` は 4.0.9。足した依存が連れてきた cross-spawn(重大)を、公開から2週間以上の版に上げた(`npm update --before`)。vite・semver・ws は #76 で main に入れ、この PR はその上に載せ直した(12/21)。SDK が使う standardwebhooks の依存に中(moderate)が1件残る(CI の基準は高以上。Webhook の検証用で、このアプリは使わない)
   - Vercel のチーム名は `masaharu1223s-projects`。チーム用の発行元 `https://oidc.vercel.com/masaharu1223s-projects` は公開鍵の情報を公開している(RS256)
 - [x] 5. 型チェック・lint・単体・DB 統合・ビルド → code-reviewer
   - 2026-12-17: 型チェック・lint・単体 278件・ビルドが通過(DB は変えていないので DB 統合は省略)。code-reviewer: Approve、CRITICAL / HIGH なし。MEDIUM 2件(本番での2回目の交換の確認、ワークスペースが複数のルール)は、確認手順と README に反映。LOW 3件はそのまま
