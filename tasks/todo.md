@@ -505,3 +505,49 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
   - 順番は 0006 と逆で、「アプリをデプロイ(表を使わなくなる)→ 本番 DB に 0007」。先に表を消すと、今の本番のコードが残っている間に、古い API が呼ばれたときに 500 になるため。
   - 本番に流すのは、マージのあとに改めて承認をもらってから。
 - B. `docs/qa.md` の古い流れの説明(アップロード〜翻訳の手順、`/api/extract` と `/api/process`)。案: 書き直さず、該当の節の先頭に「PR 5 で消した。今は `/api/translations` を1回呼ぶ」と注記する。質問と回答の記録なので、当時の説明は残すため。
+
+## Claude の認証を API キーから OIDC フェデレーションに移す(ブランチ `feature/claude-oidc-federation`)
+目的: 何年でも使える `ANTHROPIC_API_KEY` を置かずに Claude を呼べるようにする。Vercel が関数に渡す ID トークン(JWT)を、Claude の Workload Identity Federation(WIF)で短命のアクセストークンに交換する。流れの図: https://claude.ai/artifact/ENL2PRd183RUMXNMeNfTKk
+
+調べて分かったこと(2026-12-13)
+- SDK は 0.99 以降で WIF に対応(`oidcFederationProvider`)。今は 0.78。`credentials` を渡すと SDK がトークンを覚えておき、切れる前に取り直す。
+- SDK は `apiKey`(既定は環境変数 `ANTHROPIC_API_KEY`)があると、そちらを優先する。コードで `apiKey: null` を明示する。
+- Vercel の発行元は公開鍵の情報を公開している。署名は RS256(非対称)。対応する項目に `jti` がないので、同じトークンで何度交換しても弾かれない見込み。
+- 翻訳は `after()` の中で Claude を呼ぶ。そこで Vercel のトークンが取れるかは、本番でしか確かめられない(プレビューには DB の環境変数がない)。
+
+あなたの作業(Claude Console と Vercel。管理者の権限が要る)
+- [x] U1. Vercel のプロジェクト設定で、OIDC の発行元の形式(Team / Global)とチーム名を確かめる
+- [x] U2. Claude Console の Settings → Workload identity に、Custom OIDC で Vercel の発行元を登録する
+- [x] U3. サービスアカウントを作る
+- [x] U4. ルールを作る: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:` の production と development だけ、`aud` は `https://vercel.com/<チーム>`。有効期間は 600 秒
+  - 2026-12-21〜22: 発行元・サービスアカウント・ルールを作成(条件は CEL 式)。発行元の JTI リプレイ保護はオフ、トークンの最大有効期間は 12 時間(手元の開発用トークンが12時間で、1 のままだと `jwt_lifetime_too_long` で断られたため)
+- [ ] U5. ルール・組織・サービスアカウントの ID を、Vercel(Production と Development)に普通の環境変数として入れる(秘密ではない)
+- [x] U6. 手元: Vercel CLI を入れて `vercel login` と `vercel link`(手元で開発用のトークンを取るため)
+
+実装(このブランチ)
+- [x] 1. `@anthropic-ai/sdk` を上げる(下の A)。`@vercel/oidc` を足す(4.0.9。公開から2週間以上たった版)
+- [x] 2. `src/lib/llm.ts`: `apiKey: null` と `credentials: oidcFederationProvider({ identityTokenProvider: () => getVercelOidcToken(), ... })` で作る。ID が足りないときは、起動時ではなく呼んだときに分かりやすいエラーにする
+- [x] 3. テスト: クライアントを OIDC の設定で作ること、`apiKey` を使わないことを単体テストで確かめる。SDK を上げても既存のテストが通ること
+- [x] 4. 文書: README の環境変数の表と手順、`.env.example`、`docs/design-notes.md`(理由と、戻し方)
+  - 2026-12-17: SDK は 0.137.0、`@vercel/oidc` は 4.0.9。足した依存が連れてきた cross-spawn(重大)を、公開から2週間以上の版に上げた(`npm update --before`)。vite・semver・ws は #76 で main に入れ、この PR はその上に載せ直した(12/21)。SDK が使う standardwebhooks の依存に中(moderate)が1件残る(CI の基準は高以上。Webhook の検証用で、このアプリは使わない)
+  - Vercel のチーム名は `masaharu1223s-projects`。チーム用の発行元 `https://oidc.vercel.com/masaharu1223s-projects` は公開鍵の情報を公開している(RS256)
+- [x] 5. 型チェック・lint・単体・DB 統合・ビルド → code-reviewer
+  - 2026-12-17: 型チェック・lint・単体 278件・ビルドが通過(DB は変えていないので DB 統合は省略)。code-reviewer: Approve、CRITICAL / HIGH なし。MEDIUM 2件(本番での2回目の交換の確認、ワークスペースが複数のルール)は、確認手順と README に反映。LOW 3件はそのまま
+- [x] 6. 手元で確認(`next start`、テスト用ブランチ、`ANTHROPIC_API_KEY` を外した状態): 貼り付けとファイルの翻訳ができる
+  - 2026-12-22: 貼り付けと TXT ファイルの翻訳が、どちらも完了まで通った。切れていた開発用トークンを `@vercel/oidc` が自動で取り直すことも確かめた
+  - つまずき1: 発行元の最大有効期間が 1 時間で、12時間の開発用トークンが断られた → 12 時間にした
+  - つまずき2: `vercel link` が `.vercel/repo.json` しか作らず、トークンを取り直せなかった(`project.json not found`)→ `repo.json` をどけて `vercel link --yes --project` でリンクし直した。README に追記
+  - `vercel link` は `.gitignore` に `.env*` を足すので、毎回戻した
+- [ ] 7. PR → マージ(ユーザー)→ 本番で翻訳を確かめる(ログイン中とログアウト)
+  - アクセストークンの期限(ルールの有効期間)より長くあけて、もう一度翻訳する(アクセストークンが切れたあとの2回目の交換が、`after()` の中でも成功するか。code-reviewer の指摘)
+  - 失敗したら、Vercel の Instant Rollback で前のデプロイに戻す。前のデプロイは API キーで動くので、本番で確かめ終わるまで `ANTHROPIC_API_KEY` は Vercel に残しておく
+- [ ] 8. 本番で動いたら、Claude Console で API キーを無効にし、Vercel と手元から消す(ユーザー)
+
+## Claude の OIDC で確認したいこと
+- A. SDK をどこまで上げるか。案: 0.x の最後の 0.137.0(2026-10-20)。1.x は大きな版の変更なので、別の PR にする。
+- B. 手元の開発用トークンの取り方。案: `vercel env pull` は使わず、`@vercel/oidc` に `vercel login` と `vercel link` の情報から取らせる。`vercel env pull` は `.env.local` を丸ごと上書きするため。
+- C. 本番で確かめる手順。案: 上の 7 のとおり、OIDC だけにしてマージし、だめなら Instant Rollback で戻す。API キーと OIDC の両方に対応するコードは書かない(戻す手段があるので、一時的な分岐を増やさない)。
+
+あとでやること(別の PR)
+- 手元の `.env.local` の暗号化(dotenvx など。コミットはしない)。Next.js、`start-test-server.mjs`、DB 統合テストが読めるようにする必要がある
+- 本番の残りの秘密の値(ElevenLabs、Neon、`BETTER_AUTH_SECRET`、`GOOGLE_CLIENT_SECRET`)を Vercel の Sensitive にする(ユーザー)

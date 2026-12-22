@@ -2,9 +2,44 @@
 // Claude の応答後の失敗は、課金済みとして区別して扱う。
 
 import Anthropic from "@anthropic-ai/sdk";
+import { oidcFederationProvider } from "@anthropic-ai/sdk/lib/credentials/oidc-federation";
+import type { AccessTokenProvider } from "@anthropic-ai/sdk/lib/credentials/types";
+import { getVercelOidcToken } from "@vercel/oidc";
 
+const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+
+// 引数: 環境変数の名前 / 返り値: その値(空なら、何が足りないか分かるエラーを投げる)
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set (needed for Claude OIDC federation)`);
+  return value;
+}
+
+// API キーの代わりに、Vercel が関数に渡す ID トークン(JWT)を、Claude の短命なアクセストークンに交換して使う。
+// 設定は最初に Claude を呼ぶときに読む。足りないときに、ビルドや起動ではなく翻訳の失敗として分かるようにするため。
+// 引数: なし / 返り値: アクセストークンを用意する関数(SDK が覚えておき、切れる前に取り直す)
+function vercelFederationCredentials(): AccessTokenProvider {
+  let provider: AccessTokenProvider | undefined;
+  return async (opts) => {
+    provider ??= oidcFederationProvider({
+      identityTokenProvider: () => getVercelOidcToken(),
+      federationRuleId: requireEnv("ANTHROPIC_FEDERATION_RULE_ID"),
+      organizationId: requireEnv("ANTHROPIC_ORGANIZATION_ID"),
+      serviceAccountId: process.env.ANTHROPIC_SERVICE_ACCOUNT_ID || undefined,
+      baseURL: ANTHROPIC_BASE_URL,
+      fetch: globalThis.fetch,
+    });
+    return provider(opts);
+  };
+}
+
+// apiKey と authToken に null を明示する。省くと SDK が環境変数 ANTHROPIC_API_KEY などを読み、
+// そちらを OIDC より優先してしまうため。
 const anthropic = new Anthropic({
-  apiKey: process.env.ANTHROPIC_API_KEY,
+  apiKey: null,
+  authToken: null,
+  baseURL: ANTHROPIC_BASE_URL,
+  credentials: vercelFederationCredentials(),
 });
 
 const CLAUDE_MODEL = process.env.ANTHROPIC_MODEL ?? "claude-haiku-4-5-20251001";
