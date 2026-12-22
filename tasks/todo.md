@@ -516,12 +516,13 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
 - 翻訳は `after()` の中で Claude を呼ぶ。そこで Vercel のトークンが取れるかは、本番でしか確かめられない(プレビューには DB の環境変数がない)。
 
 あなたの作業(Claude Console と Vercel。管理者の権限が要る)
-- [ ] U1. Vercel のプロジェクト設定で、OIDC の発行元の形式(Team / Global)とチーム名を確かめる
-- [ ] U2. Claude Console の Settings → Workload identity に、Custom OIDC で Vercel の発行元を登録する
-- [ ] U3. サービスアカウントを作る
-- [ ] U4. ルールを作る: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:` の production と development だけ、`aud` は `https://vercel.com/<チーム>`。有効期間は 600 秒
+- [x] U1. Vercel のプロジェクト設定で、OIDC の発行元の形式(Team / Global)とチーム名を確かめる
+- [x] U2. Claude Console の Settings → Workload identity に、Custom OIDC で Vercel の発行元を登録する
+- [x] U3. サービスアカウントを作る
+- [x] U4. ルールを作る: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:` の production と development だけ、`aud` は `https://vercel.com/<チーム>`。有効期間は 600 秒
+  - 2026-12-21〜22: 発行元・サービスアカウント・ルールを作成(条件は CEL 式)。発行元の JTI リプレイ保護はオフ、トークンの最大有効期間は 12 時間(手元の開発用トークンが12時間で、1 のままだと `jwt_lifetime_too_long` で断られたため)
 - [ ] U5. ルール・組織・サービスアカウントの ID を、Vercel(Production と Development)に普通の環境変数として入れる(秘密ではない)
-- [ ] U6. 手元: Vercel CLI を入れて `vercel login` と `vercel link`(手元で開発用のトークンを取るため)
+- [x] U6. 手元: Vercel CLI を入れて `vercel login` と `vercel link`(手元で開発用のトークンを取るため)
 
 実装(このブランチ)
 - [x] 1. `@anthropic-ai/sdk` を上げる(下の A)。`@vercel/oidc` を足す(4.0.9。公開から2週間以上たった版)
@@ -532,9 +533,13 @@ HTTP から独立した関数として作る(あとでキューに移すとき�
   - Vercel のチーム名は `masaharu1223s-projects`。チーム用の発行元 `https://oidc.vercel.com/masaharu1223s-projects` は公開鍵の情報を公開している(RS256)
 - [x] 5. 型チェック・lint・単体・DB 統合・ビルド → code-reviewer
   - 2026-12-17: 型チェック・lint・単体 278件・ビルドが通過(DB は変えていないので DB 統合は省略)。code-reviewer: Approve、CRITICAL / HIGH なし。MEDIUM 2件(本番での2回目の交換の確認、ワークスペースが複数のルール)は、確認手順と README に反映。LOW 3件はそのまま
-- [ ] 6. 手元で確認(`next start`、テスト用ブランチ、`ANTHROPIC_API_KEY` を外した状態): 貼り付けとファイルの翻訳ができる
+- [x] 6. 手元で確認(`next start`、テスト用ブランチ、`ANTHROPIC_API_KEY` を外した状態): 貼り付けとファイルの翻訳ができる
+  - 2026-12-22: 貼り付けと TXT ファイルの翻訳が、どちらも完了まで通った。切れていた開発用トークンを `@vercel/oidc` が自動で取り直すことも確かめた
+  - つまずき1: 発行元の最大有効期間が 1 時間で、12時間の開発用トークンが断られた → 12 時間にした
+  - つまずき2: `vercel link` が `.vercel/repo.json` しか作らず、トークンを取り直せなかった(`project.json not found`)→ `repo.json` をどけて `vercel link --yes --project` でリンクし直した。README に追記
+  - `vercel link` は `.gitignore` に `.env*` を足すので、毎回戻した
 - [ ] 7. PR → マージ(ユーザー)→ 本番で翻訳を確かめる(ログイン中とログアウト)
-  - 10分以上あけて、もう一度翻訳する(アクセストークンが切れたあとの2回目の交換が、`after()` の中でも成功するか。code-reviewer の指摘)
+  - アクセストークンの期限(ルールの有効期間)より長くあけて、もう一度翻訳する(アクセストークンが切れたあとの2回目の交換が、`after()` の中でも成功するか。code-reviewer の指摘)
   - 失敗したら、Vercel の Instant Rollback で前のデプロイに戻す。前のデプロイは API キーで動くので、本番で確かめ終わるまで `ANTHROPIC_API_KEY` は Vercel に残しておく
 - [ ] 8. 本番で動いたら、Claude Console で API キーを無効にし、Vercel と手元から消す(ユーザー)
 

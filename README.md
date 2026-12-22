@@ -73,18 +73,25 @@ Vercel では、この2つを **Production だけ** に置く(Preview・Developm
 
 翻訳で Claude を呼ぶときは、API キーを使わない。Vercel が関数に渡す ID トークン(JWT)を、Claude の Workload Identity Federation で、短い時間だけ使えるアクセストークンに交換して使う。交換、トークンの保持、切れる前の取り直しは SDK(`@anthropic-ai/sdk`)がやる。
 
-- 期限のない秘密の値を、Vercel にも `.env.local` にも置かずに済む。漏れても、被害はトークンの期限(10分)までで終わる。
+- 期限のない秘密の値を、Vercel にも `.env.local` にも置かずに済む。漏れても、被害はトークンの期限までで終わる。
 - 環境変数に置くのは、ルール・組織・サービスアカウントの ID だけで、どれも秘密ではない。
 
 最初に1回だけ、Claude Console の Settings → Workload identity で次を作る(組織の管理者の権限が要る)。
 
-1. 発行元(Custom OIDC): Vercel のプロジェクト設定にある OIDC の発行元の URL(トークンの `iss` と同じ値)
+1. 発行元(Custom OIDC): Vercel のプロジェクト設定にある OIDC の発行元の URL(トークンの `iss` と同じ値)。JWKS は OIDC ディスカバリーのまま。「トークンの検証」は次のようにする
+   - JTI リプレイ保護: オフ。Vercel のトークンには `jti` がなく、同じトークンを何度も交換に使うため
+   - トークンの最大有効期間: 12 時間。手元で `vercel link` が取ってくる開発用のトークンが12時間あるため(1 のままだと `jwt_lifetime_too_long` で断られる)
 2. サービスアカウント: このアプリ用
-3. ルール: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:production` と `…:environment:development` のトークンだけを通す。有効期間は 600 秒。対象は、上のサービスアカウント1つと、ワークスペース1つに絞る(アプリはワークスペースの ID を渡さないため、複数を対象にすると交換が失敗する)
+3. ルール: `sub` が `owner:<チーム>:project:english-pdf-changer:environment:production` と `…:environment:development` のトークンだけを通す。条件は CEL 式で `claims.sub in [...]` と書く。アクセストークンの有効期間は短めにする。対象は、上のサービスアカウント1つと、ワークスペース1つに絞る(アプリはワークスペースの ID を渡さないため、複数を対象にすると交換が失敗する)
 
 作った ID は、Vercel の Production と Development に置く(Preview には置かない。Preview には DB の接続先もなく、ルールでも通さない)。
 
 手元で動かすときは、Vercel CLI で `vercel login` と `vercel link` をしておく。`@vercel/oidc` が、そのログイン情報から開発用の ID トークンを取ってくる(約12時間で切れたら、自動で取り直す)。`vercel env pull` は `.env.local` を丸ごと上書きするので使わない。
+
+`vercel link` について、手元で確かめて分かったことが2つある。
+
+- `.vercel/project.json` ができていることを確かめる。`.vercel/repo.json` だけだと、トークンが切れたときに取り直せない(`project.json not found` のエラーになる)。そのときは `repo.json` をどけて、`vercel link --yes --scope <チーム> --project english-pdf-changer` でリンクし直す
+- `vercel link` は `.gitignore` に `.env*` を書き足すことがある。もともと `.env*.local` と `.vercel` は除外してあるので、`git checkout -- .gitignore` で戻す(`.env*` のままだと `.env.example` まで除外の対象になる)
 
 ## 主要コマンド
 
@@ -214,8 +221,8 @@ Vercelの環境変数に `BETTER_AUTH_SECRET` が設定されていないか、�
 サーバーのログに出ているエラーで見分ける。
 
 - `ANTHROPIC_FEDERATION_RULE_ID is not set` など: その環境変数が未設定。Vercel では、変えたあとに Redeploy が要る。
-- `Token exchange failed with status 401`: Claude Console のルールに合わない(発行元の URL、`sub` の条件、環境)。理由は Claude Console の認証の履歴に出る。
-- `The 'x-vercel-oidc-token' header is missing` や、Vercel のトークンを取れないというエラー(手元): `vercel login` と `vercel link` をし直す。
+- `Token exchange failed with status 401`: Claude Console の設定に合わない(発行元の URL、`sub` の条件、トークンの最大有効期間など)。理由は Claude Console の Workload identity の「認証イベント」に出る(例: `jwt_lifetime_too_long` なら、発行元の最大有効期間を見直す)。
+- `The 'x-vercel-oidc-token' header is missing` や `project.json not found` など、Vercel のトークンを取れないというエラー(手元): `vercel login` と `vercel link` をし直す。`.vercel/project.json` ができているかも確かめる(上記「Claude の認証」)。
 
 ### ログイン後にリダイレクトエラーになる
 
